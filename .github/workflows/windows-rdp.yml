@@ -1,1 +1,73 @@
+name: Windows Cloud RDP
 
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rdp:
+    if: github.actor == 'yahya6067on'
+    runs-on: windows-latest
+    timeout-minutes: 355
+    env:
+      RDP_USER: NvDAdmin
+
+    steps:
+      - name: 1. Enable RDP (NLA on, Tailscale-only)
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1
+          Get-NetFirewallRule -DisplayGroup "Remote Desktop" |
+            Set-NetFirewallRule -Enabled True -RemoteAddress 100.64.0.0/10
+
+      - name: 2. Create RDP user
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:RDP_PASSWORD)) { throw "RDP_PASSWORD secret is not set" }
+          $pw = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          New-LocalUser -Name $env:RDP_USER -Password $pw -PasswordNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER
+
+      - name: 3. Install and connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:TAILSCALE_AUTHKEY)) { throw "TAILSCALE_AUTHKEY secret is not set" }
+
+          $msi = Join-Path $env:RUNNER_TEMP "tailscale.msi"
+          Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi
+
+          $sig = Get-AuthenticodeSignature $msi
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Tailscale') {
+            throw "Tailscale installer signature check failed"
+          }
+
+          Start-Process msiexec -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          & $ts up --authkey="$env:TAILSCALE_AUTHKEY" --hostname="github-rdp-server"
+
+          $ip = $null
+          for ($i = 0; $i -lt 20 -and -not $ip; $i++) {
+            Start-Sleep -Seconds 3
+            $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
+          }
+          if (-not $ip) { throw "Tailscale did not come up" }
+
+          Write-Host "RDP server is ready."
+          Write-Host "Connect with mstsc to: $ip"
+          Write-Host "Username: $env:RDP_USER (password is your RDP_PASSWORD secret)"
+
+      - name: 4. Keep server alive
+        shell: pwsh
+        run: |
+          for ($i = 1; $i -le 345; $i++) {
+            Start-Sleep -Seconds 60
+            Write-Host "[$i/345] Server running..."
+          }
